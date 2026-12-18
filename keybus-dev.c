@@ -16,13 +16,16 @@
 #include <linux/interrupt.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
+#include <linux/pinctrl/pinconf-generic.h>
 #include <linux/circ_buf.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
+#include <linux/timekeeping.h>
+#include <linux/version.h>
 #include <asm/bitops.h>
-#include <linux/platform_data/bcm2708.h>
 
 #include "keybus-protocol.h"
 
@@ -45,6 +48,7 @@ static ssize_t dev_read(struct file *, char *, size_t, loff_t *);
 static ssize_t dev_write(struct file *, const char *, size_t, loff_t *);
 
 static struct file_operations fops = {
+    .owner = THIS_MODULE,
     .open = dev_open,
     .read = dev_read,
     .write = dev_write,
@@ -60,11 +64,25 @@ MODULE_PARM_DESC(active_low, " Active low: Inverted = 1, Normal = 0");
 
 static unsigned int gpio_clk = 24;
 module_param(gpio_clk, uint, S_IRUGO);
-MODULE_PARM_DESC(gpio_clk, " GPIO Clock number (default=24)");
+MODULE_PARM_DESC(gpio_clk, " BCM2835 GPIO line offset for clock (default=24)");
 
 static unsigned int gpio_data = 23;
 module_param(gpio_data, uint, S_IRUGO);
-MODULE_PARM_DESC(gpio_data, " GPIO Data number (default=23)");
+MODULE_PARM_DESC(gpio_data, " BCM2835 GPIO line offset for data (default=23)");
+
+static struct device *keybus_gpio_device;
+static struct gpio_desc *gpio_clk_desc;
+static struct gpio_desc *gpio_data_desc;
+static bool gpio_clk_bias_enabled;
+static bool gpio_data_bias_enabled;
+static struct gpiod_lookup_table keybus_gpio_lookup = {
+    .dev_id = "keybusdev",
+    .table = {
+        GPIO_LOOKUP("pinctrl-bcm2835", 24, "clk", GPIO_ACTIVE_HIGH),
+        GPIO_LOOKUP("pinctrl-bcm2835", 23, "data", GPIO_ACTIVE_HIGH),
+        { }
+    },
+};
 
 // irq stuff
 #define IRQ_HANDLER_INIT -2
@@ -78,7 +96,7 @@ MODULE_PARM_DESC(gpio_data, " GPIO Data number (default=23)");
 #define PACKET_MAX_LEN 12
 
 static int irq_number;
-static struct timespec ts_last;
+static struct timespec64 ts_last;
 static char keybus_status = 0;
 static unsigned int crc_errors = 0;
 static struct {
@@ -92,8 +110,10 @@ static DECLARE_WAIT_QUEUE_HEAD(in_packets_wait_queue);
 static unsigned int packet_count = 0;
 
 static ssize_t ts_last_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf) {
-    return sprintf(buf, "%.2lu:%.2lu:%.2lu:%.9lu\n", (ts_last.tv_sec/3600)%24,
-                   (ts_last.tv_sec/60) % 60, ts_last.tv_sec % 60, ts_last.tv_nsec );
+    return sprintf(buf, "%02lld:%02lld:%02lld:%09ld\n",
+                   (long long)((ts_last.tv_sec / 3600) % 24),
+                   (long long)((ts_last.tv_sec / 60) % 60),
+                   (long long)(ts_last.tv_sec % 60), ts_last.tv_nsec);
 }
 
 static ssize_t packet_count_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf) {
@@ -151,44 +171,109 @@ static struct attribute_group attr_group = {
 
 static struct kobject *keybus_kobj;
 
-static irqreturn_t clk_irq_handler(unsigned int irq, void *dev_id, struct pt_regs *regs);
+static irqreturn_t clk_irq_handler(int irq, void *dev_id);
+
+static void release_keybus_gpios(void) {
+    int result;
+
+    if (gpio_data_desc) {
+        if (gpio_data_bias_enabled) {
+            result = gpiod_set_config(gpio_data_desc,
+                                      pinconf_to_config_packed(PIN_CONFIG_BIAS_DISABLE, 0));
+            if (result < 0)
+                printk(KERN_WARNING "%s: failed to clear Data GPIO bias: %d\n", DEVICE_NAME, result);
+            gpio_data_bias_enabled = false;
+        }
+        gpiod_put(gpio_data_desc);
+        gpio_data_desc = NULL;
+    }
+
+    if (gpio_clk_desc) {
+        if (gpio_clk_bias_enabled) {
+            result = gpiod_set_config(gpio_clk_desc,
+                                      pinconf_to_config_packed(PIN_CONFIG_BIAS_DISABLE, 0));
+            if (result < 0)
+                printk(KERN_WARNING "%s: failed to clear Clock GPIO bias: %d\n", DEVICE_NAME, result);
+            gpio_clk_bias_enabled = false;
+        }
+        gpiod_put(gpio_clk_desc);
+        gpio_clk_desc = NULL;
+    }
+
+    if (keybus_gpio_device) {
+        root_device_unregister(keybus_gpio_device);
+        keybus_gpio_device = NULL;
+    }
+
+    gpiod_remove_lookup_table(&keybus_gpio_lookup);
+}
 
 static int __init keybus_init(void) {
     int result;
-    unsigned long flags = GPIOF_DIR_IN | (active_low ? GPIOF_ACTIVE_LOW : 0);
+    unsigned long irq_flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING;
 
     in_packets.head = 0;
     in_packets.tail = 0;
 
-    result = gpio_request_one(gpio_clk, flags, "keybusdev_clk");
+    keybus_gpio_lookup.table[0].chip_hwnum = gpio_clk;
+    keybus_gpio_lookup.table[0].flags = active_low ? GPIO_ACTIVE_LOW : GPIO_ACTIVE_HIGH;
+    keybus_gpio_lookup.table[1].chip_hwnum = gpio_data;
+    keybus_gpio_lookup.table[1].flags = active_low ? GPIO_ACTIVE_LOW : GPIO_ACTIVE_HIGH;
+    gpiod_add_lookup_table(&keybus_gpio_lookup);
+
+    keybus_gpio_device = root_device_register("keybusdev");
+    if (IS_ERR(keybus_gpio_device)) {
+        result = PTR_ERR(keybus_gpio_device);
+        keybus_gpio_device = NULL;
+        goto release_gpios;
+    }
+
+    gpio_clk_desc = gpiod_get(keybus_gpio_device, "clk", GPIOD_IN);
+    if (IS_ERR(gpio_clk_desc)) {
+        result = PTR_ERR(gpio_clk_desc);
+        gpio_clk_desc = NULL;
+        printk(KERN_ALERT "%s: failed to request Clock GPIO %u: %d\n", DEVICE_NAME, gpio_clk, result);
+        goto release_gpios;
+    }
+
+    gpio_data_desc = gpiod_get(keybus_gpio_device, "data", GPIOD_IN);
+    if (IS_ERR(gpio_data_desc)) {
+        result = PTR_ERR(gpio_data_desc);
+        gpio_data_desc = NULL;
+        printk(KERN_ALERT "%s: failed to request Data GPIO %u: %d\n", DEVICE_NAME, gpio_data, result);
+        goto release_gpios;
+    }
+
+    result = gpiod_set_config(gpio_clk_desc,
+                              pinconf_to_config_packed(PIN_CONFIG_BIAS_PULL_UP, 0));
     if (result < 0) {
-        printk(KERN_INFO "%s: invalid Clock GPIO %d: %d\n", DEVICE_NAME, gpio_clk, result);
-        return result;
+        printk(KERN_ALERT "%s: failed to enable Clock GPIO pull-up: %d\n", DEVICE_NAME, result);
+        goto release_gpios;
     }
+    gpio_clk_bias_enabled = true;
 
-    result = gpio_request_one(gpio_data, flags, "keybusdev_data");
+    result = gpiod_set_config(gpio_data_desc,
+                              pinconf_to_config_packed(PIN_CONFIG_BIAS_PULL_UP, 0));
     if (result < 0) {
-        printk(KERN_INFO "%s: invalid Data GPIO %d: %d\n", DEVICE_NAME, gpio_data, result);
-        return result;
+        printk(KERN_ALERT "%s: failed to enable Data GPIO pull-up: %d\n", DEVICE_NAME, result);
+        goto release_gpios;
+    }
+    gpio_data_bias_enabled = true;
+
+    irq_number = gpiod_to_irq(gpio_clk_desc);
+
+    if (irq_number < 0) {
+        printk(KERN_ALERT "%s: failed to get irq for clk GPIO %u: %d\n", DEVICE_NAME, gpio_clk, irq_number);
+        result = irq_number;
+        goto release_gpios;
     }
 
-    flags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING; // TODO: does this follow active_low?
-    irq_number = gpio_to_irq(gpio_clk);
-
-    if (irq_number <= 0) {
-        printk(KERN_ALERT "%s: failed to get number irq for clk %d\n", DEVICE_NAME, gpio_clk);
-        // return -ENODEV;
-        irq_number = 418;
-    }
-
-    result = request_irq(irq_number,
-                         (irq_handler_t) clk_irq_handler,
-                         flags, "keybusdev_clk_handler",
-                         NULL);
+    result = request_irq(irq_number, clk_irq_handler, irq_flags,
+                         "keybusdev_clk_handler", NULL);
 
     if (result < 0) {
         printk(KERN_ALERT "%s: failed to request irq for clk: %d\n", DEVICE_NAME, result);
-        return result;
+        goto release_gpios;
     }
 
     printk(KERN_INFO "%s: listening to irq %d\n", DEVICE_NAME, irq_number);
@@ -198,55 +283,76 @@ static int __init keybus_init(void) {
 
     if (!keybus_kobj){
         printk(KERN_ALERT "%s: failed to create kobject mapping\n", DEVICE_NAME);
-        return -ENOMEM;
+        result = -ENOMEM;
+        goto free_irq;
     }
 
     result = sysfs_create_group(keybus_kobj, &attr_group);
 
     if (result) {
         printk(KERN_ALERT "%s: failed to create sysfs group\n", DEVICE_NAME);
-        kobject_put(keybus_kobj);
-        return result;
+        goto put_kobject;
     }
 
     // dynamically allocate a major number for the device
     major_number = register_chrdev(0, DEVICE_NAME, &fops);
     if (major_number < 0){
         printk(KERN_ALERT "%s: failed to register a major number\n", DEVICE_NAME);
-        return major_number;
+        result = major_number;
+        goto remove_sysfs_group;
     }
 
     // Register the device class
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+    keybus_class = class_create(CLASS_NAME);
+#else
     keybus_class = class_create(THIS_MODULE, CLASS_NAME);
+#endif
     if (IS_ERR(keybus_class)) {
-        unregister_chrdev(major_number, DEVICE_NAME);
         printk(KERN_ALERT "%s: failed to register a device class\n", DEVICE_NAME);
-        return PTR_ERR(keybus_class);
+        result = PTR_ERR(keybus_class);
+        keybus_class = NULL;
+        goto unregister_chrdev;
     }
 
     // Register the device driver as /dev/DEVICE_NAME
     keybus_device = device_create(keybus_class, NULL, MKDEV(major_number, 0), NULL, DEVICE_NAME);
     if (IS_ERR(keybus_device)) {
-        class_destroy(keybus_class);
-        unregister_chrdev(major_number, DEVICE_NAME);
         printk(KERN_ALERT "%s: failed to create a device\n", DEVICE_NAME);
-        return PTR_ERR(keybus_device);
+        result = PTR_ERR(keybus_device);
+        keybus_device = NULL;
+        goto destroy_class;
     }
 
     printk(KERN_INFO "%s: device registered\n", DEVICE_NAME);
 
     return 0;
+
+destroy_class:
+    class_destroy(keybus_class);
+    keybus_class = NULL;
+unregister_chrdev:
+    unregister_chrdev(major_number, DEVICE_NAME);
+remove_sysfs_group:
+    sysfs_remove_group(keybus_kobj, &attr_group);
+put_kobject:
+    kobject_put(keybus_kobj);
+    keybus_kobj = NULL;
+free_irq:
+    free_irq(irq_number, NULL);
+release_gpios:
+    release_keybus_gpios();
+    return result;
 }
 
 static void __exit keybus_exit(void){
-    gpio_free(gpio_clk);
-    gpio_free(gpio_data);
-    free_irq(irq_number, NULL);
-    kobject_put(keybus_kobj);
     device_destroy(keybus_class, MKDEV(major_number, 0));
-    class_unregister(keybus_class);
     class_destroy(keybus_class);
     unregister_chrdev(major_number, DEVICE_NAME);
+    sysfs_remove_group(keybus_kobj, &attr_group);
+    kobject_put(keybus_kobj);
+    free_irq(irq_number, NULL);
+    release_keybus_gpios();
     printk(KERN_INFO "%s: exit!\n", DEVICE_NAME);
 }
 
@@ -264,8 +370,8 @@ static void debug_print_packet(char* msg, char* packet) { // of length PACKET_MA
 }
 #endif
 
-static irqreturn_t clk_irq_handler(unsigned int irq, void *dev_id, struct pt_regs *regs) {
-    static struct timespec ts_current, ts_diff;
+static irqreturn_t clk_irq_handler(int irq, void *dev_id) {
+    static struct timespec64 ts_current, ts_diff;
     static int num_bits = IRQ_HANDLER_INIT;
     static int max_packet_bits = (PACKET_MAX_LEN - 1) * 8;
     static unsigned int byte_index = 0;
@@ -279,19 +385,19 @@ static irqreturn_t clk_irq_handler(unsigned int irq, void *dev_id, struct pt_reg
 
         num_bits = IRQ_HANDLER_WAIT;
 
-	getnstimeofday(&ts_last);
+	ktime_get_real_ts64(&ts_last);
     } else {
-	getnstimeofday(&ts_current);
+	ktime_get_real_ts64(&ts_current);
 
-	ts_diff = timespec_sub(ts_current, ts_last);
+	ts_diff = timespec64_sub(ts_current, ts_last);
 
 	ts_last = ts_current;
 
-        clk = gpio_get_value(gpio_clk);
+        clk = gpiod_get_value(gpio_clk_desc);
 
         head = in_packets.head;
 
-	if (timespec_to_ns(&ts_diff) / 1000000 > IRQ_HANDLER_SYNC_MS) {
+	if (timespec64_to_ns(&ts_diff) / 1000000 > IRQ_HANDLER_SYNC_MS) {
             // got sync
             if (num_bits >= 17 && in_packets.buffer[byte_index + 1] == 0x05) { // status
                 keybus_status = in_packets.buffer[byte_index + 2] << 1 |
@@ -314,7 +420,7 @@ static irqreturn_t clk_irq_handler(unsigned int irq, void *dev_id, struct pt_reg
                 }
             }
 
-            tail = ACCESS_ONCE(in_packets.tail);
+            tail = READ_ONCE(in_packets.tail);
 
             if (CIRC_SPACE(head, tail, CIRCULAR_BUFFER_SIZE) >= 1) {
                 // there is space, start next packet (at current head)
@@ -340,7 +446,7 @@ static irqreturn_t clk_irq_handler(unsigned int irq, void *dev_id, struct pt_reg
 
                 index = byte_index + 1 + (num_bits >> 3);
 
-                data = gpio_get_value(gpio_data) == 0 ? 1 : 0;
+                data = gpiod_get_value(gpio_data_desc) == 0 ? 1 : 0;
 
                 in_packets.buffer[index] =
                     in_packets.buffer[index] | (data << (7 - (num_bits & 0x7)));
@@ -431,7 +537,7 @@ static ssize_t dev_read(struct file *filep, char *buffer, size_t len, loff_t *of
     buf = kmalloc(len, GFP_KERNEL);
 
     if (!buf) {
-        printk(KERN_ALERT "%s: Could not allocate %d bytes of memory", DEVICE_NAME, len);
+        printk(KERN_ALERT "%s: Could not allocate %zu bytes of memory", DEVICE_NAME, len);
         return -EFAULT;
     }
 
